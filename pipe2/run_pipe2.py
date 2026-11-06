@@ -185,6 +185,9 @@ def main():
                                           / 1e6)}
                 write_status(st)
                 sd_notify("WATCHDOG=1")
+                if clock.check_system():
+                    log("system clock stepped (NTP) -> new batch")
+                    bm.rotate()
                 hb_frames = hb_infer = 0
                 last_hb = now
                 if now - last_log >= LOG_S:

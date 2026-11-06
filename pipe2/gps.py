@@ -22,7 +22,7 @@ import time
 from clock import mono_ns
 
 DEV = os.environ.get("P2_GPS_DEV", "/dev/ttyTHS1")
-LAT_S = float(os.environ.get("P2_GPS_LAT_S", "0.15"))  # epoch -> RMC end
+LAT_S = float(os.environ.get("P2_GPS_LAT_S", "0.57"))  # epoch -> RMC end; measured 2026-11-06 vs NTP (0.15 was 0.42 s short)
 MAX_HDOP = float(os.environ.get("P2_MAX_HDOP", "5.0"))
 MAX_GAP_NS = 3 * 10 ** 9      # bracket wider than this = not trusted
 KNOT = 0.514444

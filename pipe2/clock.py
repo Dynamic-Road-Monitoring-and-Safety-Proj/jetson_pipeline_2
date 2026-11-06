@@ -12,6 +12,7 @@ offset_ns starts from the system clock and is confirmed/corrected by GPS
 UTC (NMEA) once a fix exists. The Nano may boot offline, so the system
 clock is not trusted until GPS confirms it (utc_synced flag in batch meta).
 """
+import subprocess
 import threading
 import time
 
@@ -39,6 +40,32 @@ class Clock(object):
 
     def utc_s(self, m_ns):
         return (m_ns + self.offset_ns) / 1e9
+
+    def check_system(self):
+        """No battery RTC: the system clock can be hours wrong at boot and
+        get stepped later by NTP. Until GPS has confirmed UTC, notice such a
+        step and adopt it (only if timesyncd reports NTPSynchronized=yes).
+        Returns True if the offset changed (caller rotates the batch)."""
+        if self.utc_synced:
+            return False
+        cur = int(time.time() * 1e9) - mono_ns()
+        if abs(cur - self.offset_ns) < 10 ** 9:
+            return False
+        try:
+            out = subprocess.check_output(
+                ["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
+                timeout=3).decode().strip()
+        except Exception:
+            out = "no"
+        if out != "yes":
+            return False
+        with self.lock:
+            old = self.offset_ns
+            self.offset_ns = cur
+            self.source = "ntp"
+            self.events.append({"mono_ns": mono_ns(), "old_offset_ns": old,
+                                "new_offset_ns": cur, "src": "ntp"})
+        return True
 
     def snapshot(self):
         with self.lock:

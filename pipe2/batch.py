@@ -18,6 +18,7 @@ sessions/session_<ts>/batch_<n>/detections.csv + imu.csv + batch_metadata.json
 States: OPEN -> READY_TO_UPLOAD (-> UPLOADING/UPLOADED/PENDING),
         RECOVERABLE (set by recover.py for batches torn by power loss).
 """
+import glob
 import hashlib
 import os
 import queue
@@ -25,7 +26,8 @@ import threading
 import time
 
 from clock import Clock, mono_ns
-from common import (DATA, DET_HDR, IMU_HDR, atomic_json, fsync_dir)
+from common import (DATA, DET_HDR, IMU_HDR, atomic_json, fsync_dir,
+                    read_json)
 
 ROTATE_S = int(os.environ.get("P4_ROTATE_S", "300"))
 ROTATE_B = int(os.environ.get("P4_ROTATE_B", str(20 << 20)))
@@ -173,6 +175,55 @@ class BatchManager(object):
         except (ValueError, OSError):
             return 0
 
+    def _shift_csv(self, path, delta_s):
+        """Rewrite timestamp column (col 0) of path by +delta_s, atomically,
+        always from the pristine .orig copy (idempotent if interrupted)."""
+        orig = path + ".orig"
+        if not os.path.exists(orig):
+            with open(path, "rb") as f, open(orig + ".tmp", "wb") as o:
+                o.write(f.read())
+                o.flush()
+                os.fsync(o.fileno())
+            os.replace(orig + ".tmp", orig)
+        tmp = path + ".tmp"
+        with open(orig) as f, open(tmp, "w") as o:
+            o.write(f.readline())
+            for ln in f:
+                ts, _, rest = ln.partition(",")
+                o.write("%.3f,%s" % (float(ts) + delta_s, rest))
+            o.flush()
+            os.fsync(o.fileno())
+        os.replace(tmp, path)
+
+    def _correct_old(self):
+        """Earlier batches of this session were stamped with a clock that
+        was later found wrong (no RTC battery: boot clock can be hours off).
+        Shift them to the now-known offset. Originals are kept as *.orig."""
+        new = self.clock.snapshot()
+        for d in sorted(glob.glob(os.path.join(self.sess, "batch_*"))):
+            mp = os.path.join(d, "batch_metadata.json")
+            m = read_json(mp)
+            if (not m or m.get("status") != "READY_TO_UPLOAD" or
+                    m.get("utc_synced")):
+                continue
+            delta = new["offset_ns"] - m["mono_to_utc_offset_ns"]
+            if abs(delta) < 5 * 10 ** 6:
+                continue
+            for n in ("detections.csv", "imu.csv"):
+                self._shift_csv(os.path.join(d, n), delta / 1e9)
+            m["clock_correction"] = {
+                "delta_ns": delta, "orig_offset_ns": m["mono_to_utc_offset_ns"],
+                "orig_files": ["detections.csv.orig", "imu.csv.orig"]}
+            m["mono_to_utc_offset_ns"] = new["offset_ns"]
+            m["utc_synced"] = bool(new["utc_synced"])
+            m["clock_source"] = new["source"] + "-corrected"
+            for k in ("start_utc", "end_utc"):
+                if m.get(k) is not None:
+                    m[k] = m[k] + delta / 1e9
+            m["sha256"] = {n: _sha(os.path.join(d, n))
+                           for n in ("detections.csv", "imu.csv")}
+            atomic_json(mp, m)
+
     def _writer_guard(self):
         # A dead writer must be LOUD: main loop checks alive() and exits
         # non-zero so systemd restarts + recover.py repairs the batch.
@@ -201,6 +252,11 @@ class BatchManager(object):
                 self.ni += 1
             elif kind == "r":
                 self._close_batch()
+                try:
+                    self._correct_old()
+                except Exception as e:      # never kill the writer for this
+                    import sys
+                    sys.stderr.write("clock correction failed: %r\n" % e)
                 self._open()
                 self._session_state("ACTIVE")
             elif kind == "s":
