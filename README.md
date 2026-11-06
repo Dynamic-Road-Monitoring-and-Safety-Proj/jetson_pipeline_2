@@ -1,6 +1,6 @@
 # jetson_pipeline_2 — road condition logger (Jetson Nano)
 
-USB camera -> YOLO (TensorRT, conf 0.40, reports only `garbage` for now: P2_CLASSES) -> IoU tracker ->
+USB camera -> YOLO (TensorRT, conf 0.40, reports `garbage,pothole` (P2_CLASSES to change)) -> IoU tracker ->
 fusion with GPS (interpolated) + MPU6050 IMU -> session/batch CSVs.
 Starts at boot (systemd), restarts on crash/hang, new session per start.
 Uploader is dormant (API undecided). Self-contained: engine in `models/`.

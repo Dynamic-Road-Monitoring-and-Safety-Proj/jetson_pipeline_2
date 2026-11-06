@@ -3,7 +3,7 @@
 
 Engine: FP16 batch-1, built from yolov11n_best.onnx (512 input, matches
 training). Lives in jetson_pipeline_2/models/ (no Pipeline 1 dependency);
-override with P2_ENGINE. Confidence threshold 0.40 (P2_CONF). Reported classes: P2_CLASSES (default garbage only). Every call returns ALL boxes above CONF_TH (server dedups).
+override with P2_ENGINE. Confidence threshold 0.40 (P2_CONF). Reported classes: P2_CLASSES (default garbage,pothole). Every call returns ALL boxes above CONF_TH (server dedups).
 """
 import os
 import time
@@ -24,7 +24,7 @@ CLASSES = ["crack", "garbage", "manhole", "pothole"]
 # Only these classes are reported (comma list, env P2_CLASSES). Scores of
 # all other classes are ignored BEFORE argmax, so they cannot steal a box.
 KEEP = [i for i, c in enumerate(CLASSES)
-        if c in os.environ.get("P2_CLASSES", "garbage").split(",")]
+        if c in os.environ.get("P2_CLASSES", "garbage,pothole").split(",")]
 ENGINE = (os.environ.get("P2_ENGINE") or os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "..", "models",
     "yolov11n_best.engine"))

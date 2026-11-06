@@ -19,6 +19,21 @@ import time
 AGREE_NS = 500 * 10 ** 6   # GPS vs system within 0.5 s -> clock confirmed
 
 
+def ntp_synced():
+    """True if systemd-timesyncd reports the clock synchronized.
+    (Old systemd: no 'timedatectl show --value', parse 'status'.)"""
+    try:
+        out = subprocess.check_output(
+            ["timedatectl", "status"], timeout=3,
+            env={"LANG": "C", "PATH": "/usr/bin:/bin"}).decode()
+    except Exception:
+        return False
+    for ln in out.splitlines():
+        if "synchronized" in ln.lower() and ":" in ln:
+            return ln.split(":", 1)[1].strip().lower() == "yes"
+    return False
+
+
 def mono_ns():
     return int(time.monotonic() * 1e9)
 
@@ -51,13 +66,7 @@ class Clock(object):
         cur = int(time.time() * 1e9) - mono_ns()
         if abs(cur - self.offset_ns) < 10 ** 9:
             return False
-        try:
-            out = subprocess.check_output(
-                ["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
-                timeout=3).decode().strip()
-        except Exception:
-            out = "no"
-        if out != "yes":
+        if not ntp_synced():
             return False
         with self.lock:
             old = self.offset_ns
