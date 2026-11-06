@@ -69,6 +69,8 @@ class Clock(object):
         if not ntp_synced():
             return False
         with self.lock:
+            if self.utc_synced:      # GPS confirmed while we ran timedatectl
+                return False
             old = self.offset_ns
             self.offset_ns = cur
             self.source = "ntp"

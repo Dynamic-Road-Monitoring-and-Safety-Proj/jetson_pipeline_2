@@ -14,6 +14,7 @@ import calendar
 import collections
 import os
 import select
+import struct
 import sys
 import termios
 import threading
@@ -24,8 +25,41 @@ from clock import mono_ns
 DEV = os.environ.get("P2_GPS_DEV", "/dev/ttyTHS1")
 LAT_S = float(os.environ.get("P2_GPS_LAT_S", "0.57"))  # epoch -> RMC end; measured 2026-11-06 vs NTP (0.15 was 0.42 s short)
 MAX_HDOP = float(os.environ.get("P2_MAX_HDOP", "5.0"))
+HZ = int(os.environ.get("P2_GPS_HZ", "1"))   # 1 (factory) or 5 (UBX config)
 MAX_GAP_NS = 3 * 10 ** 9      # bracket wider than this = not trusted
 KNOT = 0.514444
+
+
+def ubx(cls, mid, payload):
+    body = bytes([cls, mid]) + struct.pack("<H", len(payload)) + payload
+    a = b = 0
+    for x in body:
+        a = (a + x) & 0xFF
+        b = (b + a) & 0xFF
+    return b"\xb5\x62" + body + bytes([a, b])
+
+
+def ubx_prt(baud):
+    """CFG-PRT UART1: 8N1, UBX+NMEA in/out."""
+    return ubx(0x06, 0x00, struct.pack("<BBHIIHHHH", 1, 0, 0, 0x08D0, baud,
+                                       0x0003, 0x0003, 0, 0))
+
+
+def ubx_rate(ms):
+    """CFG-RATE: measurement period, 1 nav solution per measurement, UTC."""
+    return ubx(0x06, 0x08, struct.pack("<HHH", ms, 1, 0))
+
+
+def ubx_msgs(hz):
+    """CFG-MSG: keep RMC+GGA every epoch, GSV once per second; drop
+    GLL/GSA/VTG when hz>1 (bandwidth); factory rates when hz==1."""
+    f = 1 if hz == 1 else 0
+    return [ubx(0x06, 0x01, bytes([0xF0, 0x04, 1])),
+            ubx(0x06, 0x01, bytes([0xF0, 0x00, 1])),
+            ubx(0x06, 0x01, bytes([0xF0, 0x03, hz])),
+            ubx(0x06, 0x01, bytes([0xF0, 0x01, f])),
+            ubx(0x06, 0x01, bytes([0xF0, 0x02, f])),
+            ubx(0x06, 0x01, bytes([0xF0, 0x05, f]))]
 
 
 def checksum_ok(line):
@@ -90,9 +124,10 @@ def parse_gga(f):
 class Gps(object):
     def __init__(self, clock=None, dev=DEV, on_clock_change=None):
         self.dev = dev
+        self._cfd = None
         self.clock = clock
         self.on_clock_change = on_clock_change
-        self.fixes = collections.deque(maxlen=64)
+        self.fixes = collections.deque(maxlen=64 * max(HZ, 1))
         self.lock = threading.Lock()
         self.gga = {"quality": 0, "sats": 0, "hdop": 99.9}
         self.gga_mono = 0
@@ -101,6 +136,11 @@ class Gps(object):
         self.rmc_valid = False
         self.n_lines = self.n_bad = 0
         self._pending = None
+        self.baud = None
+        self.hz_active = 1
+        self.collect = False
+        self.lat_samples = []
+        self._rx = collections.deque(maxlen=40)
         self.sats_view = 0
         self._snr_cur = []
         self.snrs = []
@@ -121,20 +161,107 @@ class Gps(object):
         if self.th:
             self.th.join(2)
 
-    def _open(self):
+    # ---- port / module configuration -------------------------------
+    def _open(self, baud=9600):
         fd = os.open(self.dev, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
         try:
+            sp = {9600: termios.B9600, 38400: termios.B38400}[baud]
             a = termios.tcgetattr(fd)
             a[0] = 0
             a[1] = 0
             a[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
             a[3] = 0
-            a[4] = a[5] = termios.B9600
+            a[4] = a[5] = sp
             a[6][termios.VMIN] = 0
             a[6][termios.VTIME] = 0
             termios.tcsetattr(fd, termios.TCSANOW, a)
         except termios.error:
             pass    # pty (tests) has no baud; plain streaming still works
+        self._cfd = fd
+        return fd
+
+    def _probe(self, fd, secs):
+        """True if a checksum-valid NMEA line arrives within secs."""
+        end = time.time() + secs
+        buf = b""
+        while time.time() < end:
+            r, _, _ = select.select([fd], [], [], 0.2)
+            if not r:
+                continue
+            try:
+                buf += os.read(fd, 512)
+            except OSError:
+                return False
+            for ln in buf.split(b"\n")[:-1]:
+                if checksum_ok(ln.decode("ascii", "ignore").strip()):
+                    return True
+            buf = buf[-200:]
+        return False
+
+    @staticmethod
+    def _send(fd, frames):
+        for fr in frames:
+            os.write(fd, fr)
+            time.sleep(0.1)
+
+    def _connect(self):
+        self._cfd = None
+        try:
+            return self._connect2()
+        except BaseException:
+            if self._cfd is not None:
+                self._cl(self._cfd)
+            raise
+
+    def _cl(self, fd):
+        if self._cfd == fd:
+            self._cfd = None
+        os.close(fd)
+
+    def _connect2(self):
+        """Open the port, find the module's baud (38400 if we configured it
+        earlier and it was not power-cycled, else 9600), then bring it to
+        the wanted mode: HZ>1 -> 38400 baud + 5 Hz RMC/GGA; HZ==1 -> factory
+        9600/1 Hz. Any failure falls back to a working 9600 stream — GPS
+        must never be lost because of the optimisation."""
+        fd, baud = None, None
+        for b in (38400, 9600):
+            f = self._open(b)
+            if self._probe(f, 2.0):
+                fd, baud = f, b
+                break
+            self._cl(f)
+        if fd is None:
+            return None
+        self.hz_active = 1
+        if HZ > 1:
+            if baud == 9600:
+                self._send(fd, [ubx_prt(38400)])
+                self._cl(fd)
+                fd = self._open(38400)
+                if not self._probe(fd, 3.0):
+                    self._cl(fd)
+                    fd = self._open(9600)
+                    if not self._probe(fd, 3.0):
+                        self._cl(fd)
+                        return None
+                    sys.stderr.write("gps: 38400 switch failed, "
+                                     "staying 9600/1Hz\n")
+                    self.baud = 9600
+                    return fd
+                baud = 38400
+            self._send(fd, [ubx_rate(1000 // HZ)] + ubx_msgs(HZ))
+        elif baud == 38400:        # back to factory mode
+            self._send(fd, [ubx_rate(1000)] + ubx_msgs(1) +
+                       [ubx_prt(9600)])
+            self._cl(fd)
+            fd = self._open(9600)
+            if not self._probe(fd, 3.0):
+                self._cl(fd)
+                return None
+            baud = 9600
+        self.baud = baud
+        self.hz_active = HZ if baud == 38400 else 1
         return fd
 
     def _run(self):
@@ -142,12 +269,14 @@ class Gps(object):
         while not self.stop_ev.is_set():
             if self.fd is None:
                 try:
-                    self.fd = self._open()
-                    buf = b""
+                    self.fd = self._connect()
                 except OSError as e:
                     sys.stderr.write("gps open failed: %s\n" % e)
+                    self.fd = None
+                if self.fd is None:
                     self.stop_ev.wait(2.0)
                     continue
+                buf = b""
             try:
                 r, _, _ = select.select([self.fd], [], [], 0.5)
                 if not r:
@@ -175,6 +304,9 @@ class Gps(object):
         if not line:
             return
         self.n_lines += 1
+        i = line.find("$")      # UBX ACK bytes may prefix an NMEA line
+        if i > 0:
+            line = line[i:]
         if not checksum_ok(line):
             self.n_bad += 1
             return
@@ -214,6 +346,10 @@ class Gps(object):
         if p is None:
             return
         r, arrival = p
+        self._rx.append(arrival)
+        if self.collect and r["utc_ns"] is not None:
+            sys_off = int(time.time() * 1e9) - mono_ns()
+            self.lat_samples.append((arrival + sys_off - r["utc_ns"]) / 1e9)
         epoch = arrival - int(LAT_S * 1e9)
         # Once the clock is GPS-confirmed, the RMC UTC field gives the exact
         # epoch regardless of reader-thread stalls (GIL, fsync, YOLO).
@@ -267,6 +403,10 @@ class Gps(object):
                 "lat": self.lat, "lon": self.lon, "speed_mps": self.speed,
                 "nmea_age_s": round((now - self.last_rx_mono) / 1e9, 1)
                 if self.last_rx_mono else None,
+                "baud": self.baud, "hz_cfg": self.hz_active,
+                "rate_hz": round((len(self._rx) - 1) * 1e9 /
+                                 max(self._rx[-1] - self._rx[0], 1), 2)
+                if len(self._rx) > 2 else None,
                 "lines": self.n_lines, "bad_lines": self.n_bad,
                 "device": self.dev}
 
