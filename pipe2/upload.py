@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Phase 5: upload worker (DORMANT stub — no network until API exists).
 
-Scans data/sessions/*/batch_*/ for READY_TO_UPLOAD or PENDING batches.
+Scans data/sessions/*/batch_*/ for READY_TO_UPLOAD, PENDING or RECOVERABLE batches.
 UPLOAD_ENABLED=0 (default): logs what WOULD upload, touches nothing.
 UPLOAD_ENABLED=1: POSTs multipart (detections.csv + imu.csv + metadata)
   to P2_UPLOAD_URL, expects JSON {"ok": true}. Idempotency key:
@@ -17,8 +17,7 @@ import sys
 import time
 import urllib.request
 
-DATA = os.environ.get("P2_DATA",
-                       "/home/sadakvision/ILGC/jetson_pipeline_2/data")
+from common import DATA, atomic_json, read_json
 ENABLED = os.environ.get("UPLOAD_ENABLED", "0") == "1"
 URL = os.environ.get("P2_UPLOAD_URL", "")
 BACKOFF = [30, 60, 120, 300, 600]
@@ -31,6 +30,8 @@ def all_batches():
         return out
     for sess in sorted(os.listdir(base)):
         sdir = os.path.join(base, sess)
+        if not os.path.isdir(sdir):
+            continue
         for b in sorted(os.listdir(sdir)):
             bdir = os.path.join(sdir, b)
             meta = os.path.join(bdir, "batch_metadata.json")
@@ -40,13 +41,13 @@ def all_batches():
 
 
 def set_state(meta, status, attempts=None):
-    with open(meta) as f:
-        m = json.load(f)
+    m = read_json(meta)
+    if m is None:
+        return
     m["status"] = status
     if attempts is not None:
         m["upload_attempts"] = attempts
-    with open(meta, "w") as f:
-        f.write(json.dumps(m, indent=1))
+    atomic_json(meta, m)
 
 
 def build_body(bdir, meta):
@@ -82,13 +83,11 @@ def try_upload(bdir, meta):
 def once():
     did = {"checked": 0, "done": 0, "pending": 0}
     for _, bdir, meta in all_batches():
-        with open(meta) as f:
-            st = json.load(f).get("status")
-        if st not in ("READY_TO_UPLOAD", "PENDING"):
+        m = read_json(meta)
+        st = m.get("status") if m else None
+        if st not in ("READY_TO_UPLOAD", "PENDING", "RECOVERABLE"):
             continue
         did["checked"] += 1
-        with open(meta) as f:
-            m = json.load(f)
         ident = "%s/%s" % (m["session_id"], m["batch_id"])
         if not ENABLED:
             print("WOULD upload %s (dormant, no network)" % ident)
@@ -117,6 +116,10 @@ def main():
     if not URL:
         print("set P2_UPLOAD_URL to enable live upload")
         return
+    for _, _, meta in all_batches():     # single worker: stale UPLOADING
+        m = read_json(meta)
+        if m and m.get("status") == "UPLOADING":
+            set_state(meta, "PENDING")
     fails = 0
     while True:
         try:

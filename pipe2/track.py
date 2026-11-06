@@ -21,7 +21,7 @@ class Tracker(object):
     def __init__(self):
         self.next_id = 1
         self.open = []    # [id, cls, x1,y1,x2,y2, first, last, maxconf, n]
-        self.closed = []
+        self.n_closed = 0     # closed tracks are not kept (no leak)
 
     def step(self, dets, sec):
         """dets: [(cls, conf, x1,y1,x2,y2)]. returns [(track_id, det)]."""
@@ -52,11 +52,11 @@ class Tracker(object):
         keep = []
         for t in self.open:
             if sec - t[7] > TRACK_MAX_MISS:
-                self.closed.append(t)
+                self.n_closed += 1
             else:
                 keep.append(t)
         self.open = keep
         return out
 
     def finish(self):
-        return self.closed + self.open
+        return self.open

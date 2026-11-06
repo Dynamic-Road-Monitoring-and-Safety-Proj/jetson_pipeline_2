@@ -1,125 +1,255 @@
 #!/usr/bin/env python3
-"""Phase 4: sessions + immutable batches for server upload.
+"""Sessions + immutable batches for server upload — single-writer design.
 
 sessions/session_<ts>/batch_<n>/detections.csv + imu.csv + batch_metadata.json
-Rotation: 5 min OR 20 MB (env P4_ROTATE_S / P4_ROTATE_B for tests).
-States: OPEN -> READY_TO_UPLOAD (+UPLOADING/UPLOADED/PENDING/RECOVERABLE later).
-fsync on finalize; session state in session.json (ACTIVE/COMPLETE).
+
+* All producers (IMU thread, detection loop, GPS clock callback) only put
+  items on a queue; ONE writer thread touches the files, so rotation can
+  never race with a write.
+* Rotation: ROTATE_S (5 min) OR ROTATE_B (20 MB), or forced when the clock
+  state changes (GPS confirmed/stepped UTC) so each batch has exactly one
+  mono->UTC offset (stored in its metadata).
+* Durability: flush every 1 s, fsync + metadata refresh every 2 s, fsync on
+  finalize. Metadata is written atomically (tmp + rename). A power cut loses
+  at most ~2 s of written data (+ up to 2.5 s of detections still waiting
+  for GPS); recover.py repairs the torn tail on next boot.
+* Timestamps in the CSVs are UTC epoch seconds (ms resolution) computed from
+  the batch's offset: ts = (mono_ns + offset_ns) / 1e9.
+States: OPEN -> READY_TO_UPLOAD (-> UPLOADING/UPLOADED/PENDING),
+        RECOVERABLE (set by recover.py for batches torn by power loss).
 """
-import json
+import hashlib
 import os
+import queue
+import threading
 import time
 
-DATA = os.environ.get("P2_DATA",
-                       "/home/sadakvision/ILGC/jetson_pipeline_2/data")
+from clock import Clock, mono_ns
+from common import (DATA, DET_HDR, IMU_HDR, atomic_json, fsync_dir)
+
 ROTATE_S = int(os.environ.get("P4_ROTATE_S", "300"))
 ROTATE_B = int(os.environ.get("P4_ROTATE_B", str(20 << 20)))
+FLUSH_S = 1.0
+FSYNC_S = 2.0
 
-DET_HDR = ["timestamp", "track_id", "class", "confidence", "x1", "y1",
-           "x2", "y2", "latitude", "longitude", "gps_valid", "accel_x",
-           "accel_y", "accel_z", "gyro_x", "gyro_y", "gyro_z"]
-IMU_HDR = ["timestamp", "accel_x", "accel_y", "accel_z",
-           "gyro_x", "gyro_y", "gyro_z"]
+
+def _sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 class BatchManager(object):
-    def __init__(self, root=DATA):
-        self.sess_id = "session_" + time.strftime("%Y%m%d_%H%M%S")
-        self.sess = os.path.join(root, "sessions", self.sess_id)
-        os.makedirs(self.sess, exist_ok=True)
+    def __init__(self, clock=None, root=DATA):
+        self.clock = clock or Clock()
+        ts = time.strftime("%Y%m%d_%H%M%S",
+                           time.gmtime(self.clock.utc_s(mono_ns())))
+        base = os.path.join(root, "sessions")
+        os.makedirs(base, exist_ok=True)
+        sid, k = "session_" + ts, 1
+        while os.path.exists(os.path.join(base, sid)):
+            k += 1
+            sid = "session_%s_%d" % (ts, k)
+        self.sess_id = sid
+        self.sess = os.path.join(base, sid)
+        os.makedirs(self.sess)
+        try:
+            with open("/proc/sys/kernel/random/boot_id") as f:
+                self.boot_id = f.read().strip()
+        except OSError:
+            self.boot_id = ""
+        self.started_mono = mono_ns()
         self._session_state("ACTIVE")
+        self.q = queue.Queue(maxsize=60000)
+        self.dropped = 0
         self.n = 0
+        self.nd = self.ni = 0
+        self.tot_det = self.tot_imu = 0
         self.det_f = self.imu_f = None
-        self.meta = None
+        self.stop_ev = threading.Event()
         self._open()
+        self.failed = None
+        self.th = threading.Thread(target=self._writer_guard, name="writer")
+        self.th.daemon = True
+        self.th.start()
 
+    # ---- producer API (thread-safe) --------------------------------
+    def det(self, mono, tail):
+        """tail: iterable of the 17 non-timestamp detection columns."""
+        self._put(("d", mono, tail))
+
+    def imu(self, mono, vals):
+        self._put(("i", mono, vals))
+
+    def rotate(self):
+        """Force a new batch (clock state changed)."""
+        try:
+            self.q.put(("r", 0, None), timeout=1.0)
+        except queue.Full:
+            self.dropped += 1
+
+    def _put(self, item):
+        try:
+            self.q.put_nowait(item)
+        except queue.Full:
+            self.dropped += 1
+
+    def alive(self):
+        return self.th.is_alive() and not self.failed
+
+    def close(self):
+        try:
+            self.q.put(("s", 0, None), timeout=2.0)
+        except queue.Full:
+            pass
+        self.th.join(10)
+        self._session_state("COMPLETE")
+        return self.sess
+
+    # ---- session / metadata ----------------------------------------
     def _session_state(self, state):
-        with open(os.path.join(self.sess, "session.json"), "w") as f:
-            f.write(json.dumps({"session_id": self.sess_id,
-                                "state": state}) + "\n")
+        atomic_json(os.path.join(self.sess, "session.json"), {
+            "session_id": self.sess_id, "state": state,
+            "boot_id": self.boot_id,
+            "started_mono_ns": self.started_mono,
+            "clock": self.clock.snapshot(),
+            "clock_events": self.clock.events})
 
+    def _meta(self, status, extra=None):
+        snap = self.off
+        m = {"session_id": self.sess_id, "batch_id": self.bid,
+             "status": status,
+             "start_utc": self.t0_utc, "end_utc": self.clock.utc_s(
+                 mono_ns()) if status != "OPEN" else None,
+             "start_mono_ns": self.t0_mono,
+             "mono_to_utc_offset_ns": snap["offset_ns"],
+             "utc_synced": snap["utc_synced"],
+             "clock_source": snap["source"],
+             "det_rows": self.nd, "imu_rows": self.ni,
+             "schema": {"detections": DET_HDR, "imu": IMU_HDR}}
+        if extra:
+            m.update(extra)
+        atomic_json(os.path.join(self.bdir, "batch_metadata.json"), m)
+
+    # ---- batch files (writer thread only) --------------------------
     def _open(self):
         self.n += 1
         self.bid = "batch_%06d" % self.n
         self.bdir = os.path.join(self.sess, self.bid)
         os.makedirs(self.bdir, exist_ok=True)
-        self.det_f = open(os.path.join(self.bdir, "detections.csv"), "w",
-                          buffering=1)
-        self.imu_f = open(os.path.join(self.bdir, "imu.csv"), "w",
-                          buffering=1)
+        self.det_f = open(os.path.join(self.bdir, "detections.csv"), "w")
+        self.imu_f = open(os.path.join(self.bdir, "imu.csv"), "w")
         self.det_f.write(",".join(DET_HDR) + "\n")
         self.imu_f.write(",".join(IMU_HDR) + "\n")
-        self.t0 = time.monotonic()
-        self._meta("OPEN")
-
-    def _meta(self, status):
-        self.meta = {"session_id": self.sess_id, "batch_id": self.bid,
-                     "start_mono": self.t0,
-                     "end_mono": time.monotonic(), "status": status,
-                     "det_rows": getattr(self, "_nd", 0),
-                     "imu_rows": getattr(self, "_ni", 0)}
-        with open(os.path.join(self.bdir, "batch_metadata.json"), "w") as f:
-            f.write(json.dumps(self.meta, indent=1))
-
-    def _size(self):
-        s = 0
-        for p in ("detections.csv", "imu.csv"):
-            try:
-                s += os.path.getsize(os.path.join(self.bdir, p))
-            except OSError:
-                pass
-        return s
-
-    def _rotate_check(self):
-        if (time.monotonic() - self.t0 >= ROTATE_S or
-                self._size() >= ROTATE_B):
-            self.close_batch()
-            self._nd = self._ni = 0
-            self._open()
-
-    def det(self, row):
-        self.det_f.write(",".join(str(x) for x in row) + "\n")
-        self._nd = getattr(self, "_nd", 0) + 1
-        self._rotate_check()
-
-    def imu(self, row):
-        self.imu_f.write(",".join(str(x) for x in row) + "\n")
-        self._ni = getattr(self, "_ni", 0) + 1
-        if self._ni % 200 == 0:
-            self._rotate_check()
-
-    def close_batch(self):
         self.det_f.flush()
         self.imu_f.flush()
-        os.fsync(self.det_f.fileno())
-        os.fsync(self.imu_f.fileno())
-        self.det_f.close()
-        self.imu_f.close()
-        self._meta("READY_TO_UPLOAD")
+        self.off = self.clock.snapshot()
+        self.t0_mono = mono_ns()
+        self.t0_utc = self.clock.utc_s(self.t0_mono)
+        self.t0 = time.monotonic()
+        self.nd = self.ni = 0
+        self._last_flush = self._last_sync = time.monotonic()
+        self._meta("OPEN")
+        fsync_dir(self.sess)
 
-    def close(self):
+    def _close_batch(self):
+        for f in (self.det_f, self.imu_f):
+            f.flush()
+            os.fsync(f.fileno())
+            f.close()
+        sums = {n: _sha(os.path.join(self.bdir, n))
+                for n in ("detections.csv", "imu.csv")}
+        sizes = {n: os.path.getsize(os.path.join(self.bdir, n))
+                 for n in ("detections.csv", "imu.csv")}
+        self.tot_det += self.nd
+        self.tot_imu += self.ni
+        self._meta("READY_TO_UPLOAD", {"sha256": sums, "bytes": sizes})
+
+    def _size(self):
         try:
-            self.close_batch()
-        except ValueError:
-            pass
-        self._session_state("COMPLETE")
-        return self.sess
+            return self.det_f.tell() + self.imu_f.tell()
+        except (ValueError, OSError):
+            return 0
+
+    def _writer_guard(self):
+        # A dead writer must be LOUD: main loop checks alive() and exits
+        # non-zero so systemd restarts + recover.py repairs the batch.
+        try:
+            self._writer()
+        except BaseException as e:
+            self.failed = repr(e)
+            import sys
+            sys.stderr.write("WRITER DIED: %s\n" % self.failed)
+
+    def _writer(self):
+        while True:
+            try:
+                kind, mono, data = self.q.get(timeout=0.5)
+            except queue.Empty:
+                kind = None
+            if kind == "d":
+                ts = (mono + self.off["offset_ns"]) / 1e9
+                self.det_f.write("%.3f,%s\n" % (
+                    ts, ",".join(str(x) for x in data)))
+                self.nd += 1
+            elif kind == "i":
+                ts = (mono + self.off["offset_ns"]) / 1e9
+                self.imu_f.write("%.3f,%.4f,%.4f,%.4f,%.2f,%.2f,%.2f\n" % (
+                    (ts,) + tuple(data)))
+                self.ni += 1
+            elif kind == "r":
+                self._close_batch()
+                self._open()
+                self._session_state("ACTIVE")
+            elif kind == "s":
+                break
+            now = time.monotonic()
+            if now - self._last_flush >= FLUSH_S:
+                self.det_f.flush()
+                self.imu_f.flush()
+                self._last_flush = now
+            if now - self._last_sync >= FSYNC_S:
+                os.fsync(self.det_f.fileno())
+                os.fsync(self.imu_f.fileno())
+                self._meta("OPEN")
+                self._last_sync = now
+            if now - self.t0 >= ROTATE_S or self._size() >= ROTATE_B:
+                self._close_batch()
+                self._open()
+        # drain whatever is left, then finalize
+        while True:
+            try:
+                kind, mono, data = self.q.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "d":
+                self.det_f.write("%.3f,%s\n" % (
+                    (mono + self.off["offset_ns"]) / 1e9,
+                    ",".join(str(x) for x in data)))
+                self.nd += 1
+            elif kind == "i":
+                self.imu_f.write("%.3f,%.4f,%.4f,%.4f,%.2f,%.2f,%.2f\n" % (
+                    ((mono + self.off["offset_ns"]) / 1e9,) + tuple(data)))
+                self.ni += 1
+        self._close_batch()
 
 
 if __name__ == "__main__":
     import sys
-    secs = int(sys.argv[1]) if len(sys.argv) > 1 else 70
+    secs = int(sys.argv[1]) if len(sys.argv) > 1 else 20
     bm = BatchManager()
     t_end = time.monotonic() + secs
     nd = ni = 0
     try:
         while time.monotonic() < t_end:
-            bm.det([round(time.monotonic(), 3), 1, "pothole", 0.9, 1, 2,
-                    3, 4, "", "", 0, 0.1, 0.2, 9.8, 0.0, 0.0, 0.0])
+            m = mono_ns()
+            bm.det(m, [1, "pothole", 0.9, 1, 2, 3, 4, "", "", 0, "",
+                       0.1, 0.2, 1.0, 0.0, 0.0, 0.0])
             nd += 1
             for _ in range(8):
-                bm.imu([round(time.monotonic(), 3), 0.1, 0.2, 9.8,
-                        0.0, 0.0, 0.0])
+                bm.imu(mono_ns(), (0.1, 0.2, 1.0, 0.0, 0.0, 0.0))
                 ni += 1
             time.sleep(0.08)
     finally:
@@ -128,4 +258,4 @@ if __name__ == "__main__":
     print("session:", s)
     print("batches:", sorted(
         os.path.basename(p) for p in glob.glob(os.path.join(s, "batch_*"))))
-    print("det_rows=%d imu_rows=%d" % (nd, ni))
+    print("det_rows=%d imu_rows=%d dropped=%d" % (nd, ni, bm.dropped))

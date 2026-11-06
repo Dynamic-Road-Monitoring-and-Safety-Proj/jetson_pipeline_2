@@ -1,131 +1,142 @@
 #!/usr/bin/env python3
-"""Phase 3: detection-to-IMU + detection-to-GPS fusion.
+"""Fusion: detection + GPS (interpolated) + nearest IMU -> one CSV row.
 
-For each detection at mono time T (seconds):
-  - nearest IMU sample (binary search, expect <= 5ms at 100Hz)
-  - GPS: stub returns invalid -> empty lat/lon, gps_valid=0 (never fabricated)
-Fused row: timestamp,track_id,class,confidence,x1,y1,x2,y2,
-           latitude,longitude,gps_valid,accel_x,accel_y,accel_z,
-           gyro_x,gyro_y,gyro_z
-YOLO never waits: IMU ring is lock-free-ish (GIL append/pop), GPS is instant.
+All streams are matched on the shared mono clock (see clock.py).
+Each detection waits briefly in a bounded pending queue until the GPS has
+reported an epoch AFTER the detection time (so the position can be
+interpolated between two fixes), or PEND_S passes (-> gps_valid=0, empty
+lat/lon). YOLO never waits: submit() is O(1) and resolution happens in poll().
+
+Row tail (after timestamp, which BatchManager adds):
+ track_id,class,confidence,x1,y1,x2,y2,latitude,longitude,gps_valid,
+ speed_mps,accel_x..z,gyro_x..z
+IMU fields are blank (not zero!) if no IMU sample within IMU_MAX_DT.
 """
 import bisect
 import collections
-import csv
 import threading
-import time
 
-from cam import Camera
-from gps import Gps
-from imu import MPU
-from track import Tracker
-from yolo import Yolo
+from clock import mono_ns
 
-IMU_RING_S = 5.0      # seconds of IMU kept for matching
-STEP_EVERY = 3        # ~10fps off 30fps stream
+IMU_RING_S = 8.0
+IMU_MAX_DT_NS = 50 * 10 ** 6
+PEND_S = 2.5
+PEND_MAX = 400
 
 
 class ImuRing(object):
     def __init__(self):
-        self.ts = collections.deque()
-        self.rows = collections.deque()
+        self.ts = []
+        self.rows = []
         self.lock = threading.Lock()
 
-    def push(self, mono_ns, row):
+    def push(self, m, row):
         with self.lock:
-            self.ts.append(mono_ns)
+            self.ts.append(m)
             self.rows.append(row)
-            while self.ts and mono_ns - self.ts[0] > IMU_RING_S * 1e9:
-                self.ts.popleft()
-                self.rows.popleft()
+            if len(self.ts) > IMU_RING_S * 130:
+                cut = len(self.ts) - int(IMU_RING_S * 110)
+                del self.ts[:cut]
+                del self.rows[:cut]
 
-    def nearest(self, mono_ns):
+    def nearest(self, m):
         with self.lock:
             if not self.ts:
                 return None, None
-            i = bisect.bisect_left(self.ts, mono_ns)
-            cands = []
-            if i < len(self.ts):
-                cands.append(i)
-            if i > 0:
-                cands.append(i - 1)
-            j = min(cands, key=lambda k: abs(self.ts[k] - mono_ns))
-            return self.rows[j], abs(self.ts[j] - mono_ns)
+            i = bisect.bisect_left(self.ts, m)
+            c = [k for k in (i - 1, i) if 0 <= k < len(self.ts)]
+            j = min(c, key=lambda k: abs(self.ts[k] - m))
+            return self.rows[j], abs(self.ts[j] - m)
 
 
-class Fuse(object):
-    def __init__(self):
-        self.ring = ImuRing()
-        self.gps = Gps()
+class Fusion(object):
+    def __init__(self, gps, ring, sink):
+        """sink(mono_ns, tail_list) receives finished rows in time order."""
+        self.gps = gps
+        self.ring = ring
+        self.sink = sink
+        self.pend = collections.deque()
+        self.n_rows = self.n_gps = self.n_imu_missing = 0
 
-    def fuse(self, track_id, det, mono_ns):
-        """det: (cls, conf, x1,y1,x2,y2). returns fused row tuple + imu dt."""
-        cls, conf, x1, y1, x2, y2 = det
-        imu, dt = self.ring.nearest(mono_ns)
-        if imu is None:
-            imu = (0.0,) * 6
-            dt = -1
-        valid, lat, lon, _, _ = self.gps.sample()
-        return ((mono_ns / 1e9, track_id, cls, round(conf, 3),
-                 int(x1), int(y1), int(x2), int(y2),
-                 lat if valid else "", lon if valid else "",
-                 1 if valid else 0) + tuple(imu), dt)
+    def submit(self, track_id, det, m):
+        if len(self.pend) >= PEND_MAX:
+            self._resolve(self.pend.popleft())
+        self.pend.append((m, track_id, det))
 
-
-def main(secs=25, out="/tmp/p3_detections.csv"):
-    cam, yolo, trk, fuse = Camera(), Yolo(), Tracker(), Fuse()
-    mpu = MPU()
-    stop = threading.Event()
-
-    def imu_loop():
-        nxt = time.monotonic()
-        while not stop.is_set():
-            mono_ns = int(time.monotonic() * 1e9)
-            fuse.ring.push(mono_ns, mpu.read())
-            nxt += 0.01
-            s = nxt - time.monotonic()
-            if s > 0:
-                time.sleep(s)
+    def poll(self, now=None):
+        now = now or mono_ns()
+        while self.pend:
+            m = self.pend[0][0]
+            decided = self.gps.last_epoch_mono > m
+            if decided or now - m >= PEND_S * 1e9:
+                self._resolve(self.pend.popleft())
             else:
-                nxt = time.monotonic()
+                break
 
-    t = threading.Thread(target=imu_loop)
-    t.start()
-    n_det, dts = 0, []
-    try:
-        with open(out, "w", newline="") as f:
-            w = csv.writer(f)
-            w.writerow(["timestamp", "track_id", "class", "confidence",
-                        "x1", "y1", "x2", "y2", "latitude", "longitude",
-                        "gps_valid", "accel_x", "accel_y", "accel_z",
-                        "gyro_x", "gyro_y", "gyro_z"])
-            t_end = time.monotonic() + secs
-            n_frame = 0
-            while time.monotonic() < t_end:
-                fr, mono = cam.read()
-                if fr is None:
-                    break
-                if n_frame % STEP_EVERY == 0:
-                    for tid, det in trk.step(yolo(fr), mono / 1e9):
-                        row, dt = fuse.fuse(tid, det, mono)
-                        w.writerow([round(row[0], 3)] + list(row[1:]))
-                        n_det += 1
-                        if dt >= 0:
-                            dts.append(dt)
-                n_frame += 1
-    finally:
-        stop.set()
-        t.join()
-        cam.release()
-        yolo.close()
-    import statistics
-    ms = (statistics.mean(dts) / 1e6) if dts else -1
-    print("detections=%d mean_imu_match=%.2fms (expect <=5) %s" %
-          (n_det, ms, "PASS" if 0 <= ms <= 5 else
-           ("EMPTY (no boxes indoors?)" if n_det == 0 else "FAIL")))
-    print("rows -> %s" % out)
+    def flush(self):
+        while self.pend:
+            self._resolve(self.pend.popleft())
+
+    def _resolve(self, item):
+        m, tid, det = item
+        cls, conf, x1, y1, x2, y2 = det
+        valid, lat, lon, spd = self.gps.at(m)
+        imu, dt = self.ring.nearest(m)
+        if imu is None or dt > IMU_MAX_DT_NS:
+            imu_f = [""] * 6
+            self.n_imu_missing += 1
+        else:
+            imu_f = ["%.4f" % imu[0], "%.4f" % imu[1], "%.4f" % imu[2],
+                     "%.2f" % imu[3], "%.2f" % imu[4], "%.2f" % imu[5]]
+        if valid:
+            self.n_gps += 1
+        tail = [tid, cls, "%.3f" % conf, int(x1), int(y1), int(x2),
+                int(y2),
+                "%.7f" % lat if valid else "",
+                "%.7f" % lon if valid else "",
+                1 if valid else 0,
+                "%.2f" % spd if valid else ""] + imu_f
+        self.n_rows += 1
+        self.sink(m, tail)
+
+
+def selftest():
+    """Synthetic check: interpolation, pending, void GPS, missing IMU."""
+    import clock as C
+    out = []
+
+    class FakeGps(object):
+        last_epoch_mono = 0
+
+        def __init__(s):
+            s.fx = [(1000, 10.0, 20.0, 5.0), (2000, 10.001, 20.001, 7.0)]
+
+        def at(s, m):
+            for a, b in zip(s.fx, s.fx[1:]):
+                if a[0] <= m <= b[0]:
+                    w = (m - a[0]) / float(b[0] - a[0])
+                    return (True, a[1] + (b[1] - a[1]) * w,
+                            a[2] + (b[2] - a[2]) * w,
+                            a[3] + (b[3] - a[3]) * w)
+            return False, None, None, None
+
+    g, ring = FakeGps(), ImuRing()
+    for k in range(0, 3000, 10):
+        ring.push(k, (0.0, 0.0, 1.0, 0.0, 0.0, 0.0))
+    f = Fusion(g, ring, lambda m, t: out.append((m, t)))
+    f.submit(1, ("pothole", 0.9, 1, 2, 3, 4), 1500)   # bracketed
+    f.submit(2, ("crack", 0.8, 1, 2, 3, 4), 5 * 10 ** 9)  # no GPS, no IMU
+    f.poll(now=1600)
+    assert not out, "must wait for GPS epoch"
+    g.last_epoch_mono = 2000
+    f.poll(now=1700)
+    assert len(out) == 1 and out[0][1][9] == 1, out
+    assert out[0][1][7] == "10.0005000" and out[0][1][10] == "6.00", out
+    f.poll(now=5 * 10 ** 9 + int(PEND_S * 1e9) + 1)
+    assert len(out) == 2 and out[1][1][9] == 0 and out[1][1][7] == ""
+    assert out[1][1][11] == "", "missing IMU must be blank"
+    print("fuse selftest PASS")
 
 
 if __name__ == "__main__":
-    import sys
-    main(int(sys.argv[1]) if len(sys.argv) > 1 else 25)
+    selftest()

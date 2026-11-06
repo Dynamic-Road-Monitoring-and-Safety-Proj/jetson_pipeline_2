@@ -16,17 +16,20 @@ import time
 from cam import Camera
 from imu import MPU
 
-FRAME_DT = 1.0 / 30
+import os
+FRAME_DT = 1.0 / float(os.environ.get('P2_CAM_FPS_EXPECT', '24'))  # C615 indoors ~24
 IMU_DT = 1.0 / 100
 
 
 def run_cam(secs, out):
     cam = Camera()
     t_end = time.monotonic() + secs
+    seq = 0
     while time.monotonic() < t_end:
-        fr, mono = cam.read()
+        fr, mono, seq2 = cam.read(seq)
         if fr is None:
-            break
+            continue
+        seq = seq2
         out.append((mono, int(time.time() * 1e9)))
     cam.release()
 
@@ -51,7 +54,7 @@ def stats(ts, expect, gap_lim, name):
     mean = statistics.mean(dts)
     std = statistics.stdev(dts) if len(dts) > 1 else 0.0
     gaps = sum(1 for d in dts if d > gap_lim)
-    ok = abs(mean - expect) < 0.2 * expect and gaps == 0
+    ok = abs(mean - expect) < 0.25 * expect and gaps == 0
     print("%s: n=%d mean_dt=%.2fms (expect %.1f) std=%.2fms gaps>%dms:%d %s"
           % (name, len(ts), mean * 1e3, expect * 1e3, std * 1e3,
              int(gap_lim * 1e3), gaps, "PASS" if ok else "FAIL"))

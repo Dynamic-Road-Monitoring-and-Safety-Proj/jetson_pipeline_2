@@ -2,8 +2,8 @@
 """Phase 1: YOLO TRT inference (all 4 classes — unlike Pipe 1, no filter).
 
 Engine: FP16 batch-1, built from yolov11n_best.onnx (512 input, matches
-training). Default engine path reuses the proven Pipe 1 build; override
-with P2_ENGINE. Every call returns ALL boxes above CONF_TH (server dedups).
+training). Lives in jetson_pipeline_2/models/ (no Pipeline 1 dependency);
+override with P2_ENGINE. Confidence threshold 0.40 (P2_CONF). Reported classes: P2_CLASSES (default garbage only). Every call returns ALL boxes above CONF_TH (server dedups).
 """
 import os
 import time
@@ -18,12 +18,16 @@ except ImportError:
     HAS_TRT = False
 
 IMG = 512
-CONF_TH = 0.35
+CONF_TH = float(os.environ.get("P2_CONF", "0.40"))
 IOU_TH = 0.45
 CLASSES = ["crack", "garbage", "manhole", "pothole"]
-ENGINE = (os.environ.get("P2_ENGINE") or
-          "/home/sadakvision/ILGC/sadakvision_archi/jetson/"
-          "yolov11n_best.engine")
+# Only these classes are reported (comma list, env P2_CLASSES). Scores of
+# all other classes are ignored BEFORE argmax, so they cannot steal a box.
+KEEP = [i for i, c in enumerate(CLASSES)
+        if c in os.environ.get("P2_CLASSES", "garbage").split(",")]
+ENGINE = (os.environ.get("P2_ENGINE") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "models",
+    "yolov11n_best.engine"))
 
 
 class Yolo(object):
@@ -77,8 +81,9 @@ class Yolo(object):
     @staticmethod
     def _nms(pred, s, dw, dh, w0, h0):
         boxes = pred[:4].T
-        scores = pred[4:].T
-        cls = scores.argmax(1)
+        scores = pred[4:].T[:, KEEP]
+        sel = scores.argmax(1)
+        cls = np.array(KEEP)[sel]
         conf = scores.max(1)
         keep = conf > CONF_TH
         boxes, cls, conf = boxes[keep], cls[keep], conf[keep]
@@ -111,13 +116,13 @@ class Yolo(object):
 if __name__ == "__main__":
     import glob
     yolo = Yolo()
+    # smoke test on any jpgs given as args
     n = 0
     t0 = time.monotonic()
-    for p in sorted(glob.glob(
-            "/home/sadakvision/ILGC/sadakvision_cv/assets/samples/"
-            "yolov11n/*.jpg"))[:4]:
+    import sys
+    for p in sys.argv[1:5]:
         for b in yolo(cv2.imread(p)):
             print(b[0], round(b[1], 2), "<-", p.split("/")[-1][:30])
             n += 1
-    print("boxes=%d fps=%.1f" % (n, 4 / max(time.monotonic() - t0, 1e-3)))
+    print("boxes=%d fps=%.1f" % (n, max(1, len(sys.argv[1:5])) / max(time.monotonic() - t0, 1e-3)))
     yolo.close()

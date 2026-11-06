@@ -1,58 +1,134 @@
 #!/usr/bin/env python3
-"""Phase 1: camera capture abstraction.
+"""Camera capture: USB UVC (MJPG) now, reader thread, always-fresh frames.
 
-source: 'csi' (Pi IMX219 via nvarguscamerasrc, 1080p30) now;
-        'usb' and 'both' later without changing callers.
-read() -> (frame BGR, mono_ns). Zero-copy NVMM until final BGR handoff.
+A thread reads the camera continuously and keeps only the NEWEST frame with
+its mono timestamp (stamped the moment the frame arrives). The YOLO loop
+takes the latest frame, so inference lag never makes the timestamp stale.
+Auto-reopens if the USB cam disappears.
+Env: P2_CAM_LAT_S (0.08), P2_CAM (usb|csi, default usb), P2_CAM_DEV (default /dev/video0),
+     P2_CAM_W/H/FPS (default 1280x720@30).
 """
 import os
+import sys
+import threading
 import time
 
 import cv2
 
-SRC = os.environ.get("P2_CAM", "csi")
+from clock import mono_ns
+
+SRC = os.environ.get("P2_CAM", "usb")
+DEV = os.environ.get("P2_CAM_DEV", "/dev/video0")
+W = int(os.environ.get("P2_CAM_W", "1280"))
+H = int(os.environ.get("P2_CAM_H", "720"))
+FPS = int(os.environ.get("P2_CAM_FPS", "30"))
+# Capture->arrival delay (exposure + USB + MJPG decode). UNCALIBRATED default;
+# frame time = arrival - this. Calibrate with a flash/IMU-tap test later.
+CAM_LAT_NS = int(float(os.environ.get("P2_CAM_LAT_S", "0.08")) * 1e9)
+
+
+def pipeline(source=SRC, dev=DEV, w=W, h=H, fps=FPS):
+    if source == "usb":
+        return ("v4l2src device=%s ! image/jpeg,width=%d,height=%d,"
+                "framerate=%d/1 ! jpegdec ! videoconvert ! "
+                "video/x-raw,format=BGR ! appsink drop=true max-buffers=1 "
+                "sync=false" % (dev, w, h, fps))
+    if source == "csi":
+        return ("nvarguscamerasrc sensor-id=0 ! video/x-raw(memory:NVMM),"
+                "width=%d,height=%d,framerate=%d/1 ! nvvidconv ! "
+                "video/x-raw,format=BGRx ! videoconvert ! "
+                "video/x-raw,format=BGR ! appsink drop=true max-buffers=1"
+                % (w, h, fps))
+    raise ValueError("unknown source: %s" % source)
 
 
 class Camera(object):
-    def __init__(self, source=SRC, width=1920, height=1080, fps=30):
+    def __init__(self, source=SRC, start=True):
         self.source = source
-        if source == "csi":
-            pipe = ("nvarguscamerasrc sensor-id=0 ! "
-                    "video/x-raw(memory:NVMM),width=%d,height=%d,"
-                    "framerate=%d/1 ! nvvidconv ! video/x-raw,format=BGRx ! "
-                    "videoconvert ! video/x-raw,format=BGR ! appsink "
-                    "drop=true max-buffers=2" % (width, height, fps))
-        elif source == "usb":
-            raise NotImplementedError("usb source lands with the USB cam")
-        else:
-            raise ValueError("unknown source: %s" % source)
-        self.cap = cv2.VideoCapture(pipe, cv2.CAP_GSTREAMER)
-        if not self.cap.isOpened():
-            raise RuntimeError("camera open failed: %s" % source)
+        self.cap = None
+        self.cond = threading.Condition()
+        self.frame = None
+        self.mono = 0
+        self.seq = 0
+        self.n = 0
+        self.reopens = 0
+        self.stop_ev = threading.Event()
+        self.th = None
+        self._open()          # fail fast at startup if camera is missing
+        if start:
+            self.start()
 
-    def read(self):
-        ok, frame = self.cap.read()
-        return (frame if ok else None), int(time.monotonic() * 1e9)
+    def _open(self):
+        cap = cv2.VideoCapture(pipeline(self.source), cv2.CAP_GSTREAMER)
+        if not cap.isOpened():
+            raise RuntimeError("camera open failed: %s" % self.source)
+        self.cap = cap
+
+    def start(self):
+        self.th = threading.Thread(target=self._run, name="cam")
+        self.th.daemon = True
+        self.th.start()
+
+    def _run(self):
+        bad = 0
+        while not self.stop_ev.is_set():
+            if self.cap is None:
+                try:
+                    self._open()
+                    self.reopens += 1
+                    bad = 0
+                except RuntimeError:
+                    self.stop_ev.wait(2.0)
+                    continue
+            ok, fr = self.cap.read()
+            m = mono_ns() - CAM_LAT_NS
+            if not ok or fr is None:
+                bad += 1
+                if bad > 30:
+                    sys.stderr.write("camera lost, reopening\n")
+                    self.cap.release()
+                    self.cap = None
+                else:
+                    time.sleep(0.02)
+                continue
+            bad = 0
+            with self.cond:
+                self.frame, self.mono = fr, m
+                self.seq += 1
+                self.n += 1
+                self.cond.notify_all()
+
+    def read(self, last_seq=0, timeout=1.0):
+        """Block for a frame newer than last_seq.
+        returns (frame|None, mono_ns, seq)."""
+        with self.cond:
+            if self.seq == last_seq:
+                self.cond.wait(timeout)
+            if self.seq == last_seq:
+                return None, self.mono, last_seq
+            return self.frame, self.mono, self.seq
 
     def release(self):
-        self.cap.release()
+        self.stop_ev.set()
+        if self.th:
+            self.th.join(2)
+        if self.cap is not None:
+            self.cap.release()
 
 
 if __name__ == "__main__":
-    import sys
-    n = int(sys.argv[1]) if len(sys.argv) > 1 else 150
+    secs = float(sys.argv[1]) if len(sys.argv) > 1 else 5
     cam = Camera()
-    got, t0 = 0, time.monotonic()
-    mono0 = None
-    while got < n:
-        fr, mono = cam.read()
-        if fr is None:
-            break
-        if mono0 is None:
-            mono0 = mono
-        got += 1
-    dt = time.monotonic() - t0
-    print("frames=%d fps=%.1f shape=%s mono_span_s=%.2f" %
-          (got, got / max(dt, 1e-3), fr.shape if got else None,
-           (mono - mono0) / 1e9 if got else 0.0))
+    t0 = time.monotonic()
+    seq, got, shape, ts = 0, 0, None, []
+    while time.monotonic() - t0 < secs:
+        fr, m, seq2 = cam.read(seq)
+        if fr is not None:
+            seq = seq2
+            got += 1
+            shape = fr.shape
+            ts.append(m)
+    dts = [(b - a) / 1e6 for a, b in zip(ts, ts[1:])]
+    print("frames=%d fps=%.1f shape=%s max_gap_ms=%.0f" %
+          (got, got / secs, shape, max(dts) if dts else -1))
     cam.release()
