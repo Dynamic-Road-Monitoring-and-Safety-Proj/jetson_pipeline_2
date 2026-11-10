@@ -2,11 +2,11 @@
 """Camera latency calibration (tap test). Pipeline/service must be STOPPED.
 
 Put the IMU board IN VIEW of the camera (resting on a table/book) and tap the
-table ~8 times, 2-3 s apart, while this runs. For every tap we compare the
+table ~12-15 times, 2-3 s apart, while this runs. For every tap we compare the
 IMU spike time (reference, ~instant) with the first frame showing motion.
 latency = frame ARRIVAL time - IMU spike time  -> set P2_CAM_LAT_S to it.
 
-Usage: cam_latency.py [SECS=25]
+Usage: cam_latency.py [SECS=40]
 """
 import os
 import sys
@@ -19,7 +19,7 @@ import cv2  # noqa: E402
 from cam import Camera  # noqa: E402
 from imu import ImuThread  # noqa: E402
 
-secs = float(sys.argv[1]) if len(sys.argv) > 1 else 25
+secs = float(sys.argv[1]) if len(sys.argv) > 1 else 40
 imu_s = []        # (mono_s, |a| in g)
 frames = []       # (arrival_mono_s, motion energy)
 
@@ -27,7 +27,7 @@ imu = ImuThread(lambda m, r: imu_s.append(
     (m / 1e9, (r[0] ** 2 + r[1] ** 2 + r[2] ** 2) ** 0.5)))
 cam = Camera()
 imu.start()
-print("TAP the table next to the IMU now (about 8 taps) for %d s ..." % secs)
+print("TAP the table next to the IMU now (12-15 taps, firm, ~2.5 s apart) for %d s ..." % secs)
 prev, seq, t_end = None, 0, time.monotonic() + secs
 while time.monotonic() < t_end:
     fr, m, s2 = cam.read(seq, timeout=0.5)
@@ -49,28 +49,41 @@ ia = np.array(imu_s)
 base = np.median(ia[:, 1])
 dev = np.abs(ia[:, 1] - base)
 thr = max(0.08, 6 * np.median(dev))
-taps, last = [], -9
-for t, d in zip(ia[:, 0], dev):
-    if d > thr and t - last > 1.2:
-        taps.append(t)
-        last = t
 fa = np.array(frames)
 fbase = np.median(fa[:, 1])
-fthr = fbase + max(1.0, 5 * np.median(np.abs(fa[:, 1] - fbase)))
+fnoise = np.median(np.abs(fa[:, 1] - fbase))
+fthr = fbase + max(1.0, 5 * fnoise)
+# tap onset = first sample reaching 25% of that tap's own peak (threshold-free)
+taps, last = [], -9
+for i, (t, d) in enumerate(zip(ia[:, 0], dev)):
+    if d > thr and t - last > 1.2:
+        last = t
+        w = (ia[:, 0] >= t) & (ia[:, 0] < t + 0.15)
+        peak = dev[w].max()
+        pre = np.where((ia[:, 0] >= t - 0.1) & (ia[:, 0] <= t + 0.15) &
+                       (dev > 0.25 * peak))[0]
+        taps.append(ia[pre[0], 0])
 lats = []
 for t in taps:
-    sel = fa[(fa[:, 0] > t - 0.05) & (fa[:, 0] < t + 0.6)]
-    hit = sel[sel[:, 1] > fthr]
-    if len(hit):
-        lats.append(hit[0, 0] - t)
+    w = (fa[:, 0] > t - 0.15) & (fa[:, 0] < t + 0.6)
+    sel = fa[w]
+    if len(sel) == 0 or sel[:, 1].max() < fthr:
+        continue
+    lvl = fbase + 0.25 * (sel[:, 1].max() - fbase)
+    hit = sel[(sel[:, 1] > lvl) & (sel[:, 0] > t - 0.15)]
+    lats.append(hit[0, 0] - t)
 print("taps detected by IMU: %d, matched in video: %d" % (len(taps), len(lats)))
-if len(lats) < 4:
-    print("FAIL: need >=4 matched taps. Make sure the IMU board is clearly in "
-          "view and tap firmly, then re-run.")
+if len(lats) < 6:
+    print("FAIL: need >=6 matched taps (got %d). IMU board must be clearly in "
+          "view and the tap firm; re-run." % len(lats))
     sys.exit(1)
-lats = np.array(lats)
-med = float(np.median(lats))
-print("latencies (s): %s" % " ".join("%.3f" % x for x in sorted(lats)))
-print("LAT=%.3f  (spread %.3f..%.3f, frame period ~%.3f)" % (
-    med, lats.min(), lats.max(), 1.0 / max(1.0, len(fa) / secs)))
-print("PASS" if lats.max() - lats.min() < 0.25 else "WARN: noisy, repeat")
+lats = np.sort(np.array(lats))
+k = max(1, len(lats) // 5)
+core = lats[k:-k] if len(lats) > 2 * k + 2 else lats      # trim 20% each side
+mean = float(core.mean())
+sem = float(core.std() / np.sqrt(len(core)))
+period = np.median(np.diff(fa[:, 0]))
+print("latencies (s): %s" % " ".join("%.3f" % x for x in lats))
+print("LAT=%.3f +- %.3f  (trimmed mean of %d of %d taps; frame period %.3f)" % (
+    mean, sem, len(core), len(lats), period))
+print("PASS" if sem < 0.02 else "WARN: still noisy (+-%.3f), do more taps" % sem)
