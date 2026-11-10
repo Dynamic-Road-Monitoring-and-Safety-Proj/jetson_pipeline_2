@@ -130,6 +130,7 @@ class BatchManager(object):
              "utc_synced": snap["utc_synced"],
              "clock_source": snap["source"],
              "det_rows": self.nd, "imu_rows": self.ni,
+             "imu_frame": "car: x=forward y=left z=up (accel g, gyro dps)",
              "schema": {"detections": DET_HDR, "imu": IMU_HDR}}
         if extra:
             m.update(extra)

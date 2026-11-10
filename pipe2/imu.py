@@ -25,6 +25,27 @@ ACCEL_SCALE = 4096.0    # +-8 g
 GYRO_SCALE = 65.5       # +-500 dps
 
 
+# Car frame: x = forward, y = left, z = up (right-handed). Each entry is the
+# sensor axis (with sign) that supplies that car axis. Mount decided
+# 2026-11-10: sensor +Z -> front, sensor +X -> up (gravity), so sensor +Y is
+# RIGHT and car-left = -Y. Same proper rotation applies to accel and gyro.
+IMU_MAP = os.environ.get("P2_IMU_MAP", "z,-y,x")
+
+
+def parse_map(spec):
+    out = []
+    for tok in spec.split(","):
+        tok = tok.strip().lower()
+        sign = -1.0 if tok.startswith("-") else 1.0
+        out.append(("xyz".index(tok.lstrip("+-")), sign))
+    if len(out) != 3 or sorted(i for i, _ in out) != [0, 1, 2]:
+        raise ValueError("bad P2_IMU_MAP: %r" % spec)
+    return out
+
+
+MAP = parse_map(IMU_MAP)
+
+
 def signed(h, l):
     v = (h << 8) | l
     return v - 65536 if v > 32767 else v
@@ -54,7 +75,16 @@ class MPU(object):
         os.write(self.fd, bytes([reg]))
         return os.read(self.fd, n)
 
-    def read(self):
+    def read(self, raw=False):
+        """(ax,ay,az,gx,gy,gz) in the CAR frame (fwd,left,up) unless raw."""
+        r = self.read_raw()
+        if raw:
+            return r
+        a = tuple(r[i] * sg for i, sg in MAP)
+        g = tuple(r[3 + i] * sg for i, sg in MAP)
+        return a + g
+
+    def read_raw(self):
         b = self._r(0x3B, 14)
         if len(b) != 14:
             raise IOError("short i2c read")

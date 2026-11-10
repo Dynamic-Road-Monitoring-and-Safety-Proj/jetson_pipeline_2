@@ -20,7 +20,7 @@ print("Slide the board FAST toward the car FRONT, return SLOWLY, ~4 times, for %
 rows = []
 t_end = time.time() + secs
 while time.time() < t_end:
-    rows.append(list(m.read())[:3])
+    rows.append(list(m.read(raw=True))[:3])
     time.sleep(0.01)
 n = len(rows)
 mean = [sum(r[i] for r in rows) / n for i in range(3)]
