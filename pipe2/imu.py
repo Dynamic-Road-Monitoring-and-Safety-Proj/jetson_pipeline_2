@@ -9,6 +9,7 @@ Raw values only (no analytics). Units: accel in g, gyro in deg/s.
 Timestamp = mid-point of the I2C read on the shared mono clock.
 An I2C error never kills the thread: re-init with backoff, count errors.
 """
+import ctypes
 import fcntl
 import os
 import sys
@@ -20,6 +21,17 @@ from clock import mono_ns
 I2C_BUS = os.environ.get("P2_I2C", "/dev/i2c-1")
 ADDR = 0x68
 I2C_SLAVE = 0x0703
+I2C_RDWR = 0x0707
+I2C_M_RD = 0x0001
+
+
+class _Msg(ctypes.Structure):
+    _fields_ = [("addr", ctypes.c_uint16), ("flags", ctypes.c_uint16),
+                ("len", ctypes.c_uint16), ("buf", ctypes.c_void_p)]
+
+
+class _Data(ctypes.Structure):
+    _fields_ = [("msgs", ctypes.POINTER(_Msg)), ("nmsgs", ctypes.c_uint32)]
 RATE_HZ = 100
 ACCEL_SCALE = 4096.0    # +-8 g
 GYRO_SCALE = 65.5       # +-500 dps
@@ -72,8 +84,21 @@ class MPU(object):
         os.write(self.fd, bytes([reg, val]))
 
     def _r(self, reg, n):
-        os.write(self.fd, bytes([reg]))
-        return os.read(self.fd, n)
+        """Register read as ONE I2C transaction (write reg + repeated-start
+        read), so another process using the bus (preview tools) can never
+        interleave between the pointer write and the data read."""
+        try:
+            wbuf = ctypes.create_string_buffer(bytes([reg]), 1)
+            rbuf = ctypes.create_string_buffer(n)
+            msgs = (_Msg * 2)(
+                _Msg(ADDR, 0, 1, ctypes.cast(wbuf, ctypes.c_void_p)),
+                _Msg(ADDR, I2C_M_RD, n, ctypes.cast(rbuf, ctypes.c_void_p)))
+            data = _Data(msgs, 2)
+            fcntl.ioctl(self.fd, I2C_RDWR, data)
+            return rbuf.raw[:n]
+        except OSError:
+            os.write(self.fd, bytes([reg]))
+            return os.read(self.fd, n)
 
     def read(self, raw=False):
         """(ax,ay,az,gx,gy,gz) in the CAR frame (fwd,left,up) unless raw."""

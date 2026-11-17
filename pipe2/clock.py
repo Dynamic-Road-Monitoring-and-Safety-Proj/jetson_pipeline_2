@@ -103,6 +103,20 @@ class Clock(object):
                 return False
             cand = sorted(good)[len(good) // 2]
             self._cand = []
+            sys_off = int(time.time() * 1e9) - mono_ns()
+            if abs(cand - sys_off) > AGREE_NS and ntp_synced():
+                # NTP-synced system clock disagrees with GPS UTC by >0.5 s:
+                # GPS UTC is wrong (u-blox starts with a default leap-second
+                # count, can be ~3 s off until it decodes the real one).
+                old = self.offset_ns
+                self.offset_ns = sys_off
+                self.source = "ntp(gps-utc-rejected)"
+                self.events.append({"mono_ns": mono_ns(),
+                                    "old_offset_ns": old,
+                                    "new_offset_ns": sys_off,
+                                    "src": "ntp-over-gps"})
+                self.utc_synced = True
+                return True
             old = self.offset_ns
             # ALWAYS adopt the GPS-derived offset (system clock may be up to
             # AGREE_NS off and is never re-checked otherwise).

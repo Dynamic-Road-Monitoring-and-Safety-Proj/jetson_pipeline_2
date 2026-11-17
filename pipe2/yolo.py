@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""Phase 1: YOLO TRT inference (all 4 classes — unlike Pipe 1, no filter).
-
-Engine: FP16 batch-1, built from yolov11n_best.onnx (512 input, matches
-training). Lives in jetson_pipeline_2/models/ (no Pipeline 1 dependency);
-override with P2_ENGINE. Confidence threshold 0.40 (P2_CONF). Reported classes: P2_CLASSES (default garbage,pothole). Every call returns ALL boxes above CONF_TH (server dedups).
-"""
+"""YOLO TensorRT inference. Model, input size and class ORDER come from
+models/model.json (engine FP16 batch-1, built from the trained model's ONNX).
+Confidence threshold 0.40 (P2_CONF). Reported classes: P2_CLASSES (default
+garbage,pothole); other classes are ignored before argmax. Per-class NMS."""
 import json
 import os
 import time
@@ -29,7 +27,8 @@ CLASSES = CFG["classes"]
 # Only these classes are reported (comma list, env P2_CLASSES). Scores of
 # all other classes are ignored BEFORE argmax, so they cannot steal a box.
 KEEP = [i for i, c in enumerate(CLASSES)
-        if c in os.environ.get("P2_CLASSES", "garbage,pothole").split(",")]
+        if c in [x.strip() for x in
+                   os.environ.get("P2_CLASSES", "garbage,pothole").split(",")]]
 ENGINE = (os.environ.get("P2_ENGINE") or os.path.join(MODELS, CFG["engine"]))
 IMG = int(CFG.get("imgsz", 512))     # verified against the engine at load
 
@@ -106,16 +105,19 @@ class Yolo(object):
         x2 = np.clip((boxes[:, 0] + boxes[:, 2] / 2 - dw) / s, 0, w0)
         y2 = np.clip((boxes[:, 1] + boxes[:, 3] / 2 - dh) / s, 0, h0)
         order = conf.argsort()[::-1]
+        # per-class NMS: offset boxes by class so classes never suppress each other
+        off = cls.astype(np.float32) * 4096.0
+        ox1, oy1, ox2, oy2 = x1 + off, y1 + off, x2 + off, y2 + off
         out = []
         while len(order):
             i = order[0]
             out.append((CLASSES[int(cls[i])], float(conf[i]),
                         float(x1[i]), float(y1[i]),
                         float(x2[i]), float(y2[i])))
-            xx1 = np.maximum(x1[i], x1[order[1:]])
-            yy1 = np.maximum(y1[i], y1[order[1:]])
-            xx2 = np.minimum(x2[i], x2[order[1:]])
-            yy2 = np.minimum(y2[i], y2[order[1:]])
+            xx1 = np.maximum(ox1[i], ox1[order[1:]])
+            yy1 = np.maximum(oy1[i], oy1[order[1:]])
+            xx2 = np.minimum(ox2[i], ox2[order[1:]])
+            yy2 = np.minimum(oy2[i], oy2[order[1:]])
             inter = np.maximum(0, xx2 - xx1) * np.maximum(0, yy2 - yy1)
             union = ((x2[i] - x1[i]) * (y2[i] - y1[i]) +
                      (x2[order[1:]] - x1[order[1:]]) *

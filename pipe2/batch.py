@@ -207,13 +207,17 @@ class BatchManager(object):
             if (not m or m.get("status") != "READY_TO_UPLOAD" or
                     m.get("utc_synced")):
                 continue
-            delta = new["offset_ns"] - m["mono_to_utc_offset_ns"]
-            if abs(delta) < 5 * 10 ** 6:
+            cc = m.get("clock_correction") or {}
+            # .orig files hold the ORIGINAL timestamps: always correct
+            # relative to the original offset, never the already-corrected one
+            base = cc.get("orig_offset_ns", m["mono_to_utc_offset_ns"])
+            delta = new["offset_ns"] - base
+            if abs(new["offset_ns"] - m["mono_to_utc_offset_ns"]) < 5 * 10 ** 6:
                 continue
             for n in ("detections.csv", "imu.csv"):
                 self._shift_csv(os.path.join(d, n), delta / 1e9)
             m["clock_correction"] = {
-                "delta_ns": delta, "orig_offset_ns": m["mono_to_utc_offset_ns"],
+                "delta_ns": delta, "orig_offset_ns": base,
                 "orig_files": ["detections.csv.orig", "imu.csv.orig"]}
             m["mono_to_utc_offset_ns"] = new["offset_ns"]
             m["utc_synced"] = bool(new["utc_synced"])

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""IMU preview / orientation capture. Safe to run while the service runs.
+"""IMU preview / orientation capture. Safe to run while the service runs (register reads are atomic I2C transactions).
 
   imu_preview.py            live view (accel g, gyro dps, 5 lines/s), Ctrl+C stops
   imu_preview.py snap NAME  hold still ~3 s, print ONE averaged line labelled NAME

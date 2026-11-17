@@ -25,6 +25,7 @@ from clock import mono_ns
 DEV = os.environ.get("P2_GPS_DEV", "/dev/ttyTHS1")
 LAT_S = float(os.environ.get("P2_GPS_LAT_S", "0.57"))  # epoch -> RMC end; measured 2026-11-06 vs NTP (0.15 was 0.42 s short)
 MAX_HDOP = float(os.environ.get("P2_MAX_HDOP", "5.0"))
+MIN_SATS = int(os.environ.get("P2_MIN_SATS", "4"))   # 3 sats = 2D fix, poor accuracy
 HZ = int(os.environ.get("P2_GPS_HZ", "1"))   # 1 (factory) or 5 (UBX config)
 MAX_GAP_NS = 3 * 10 ** 9      # bracket wider than this = not trusted
 KNOT = 0.514444
@@ -182,9 +183,9 @@ class Gps(object):
 
     def _probe(self, fd, secs):
         """True if a checksum-valid NMEA line arrives within secs."""
-        end = time.time() + secs
+        end = time.monotonic() + secs
         buf = b""
-        while time.time() < end:
+        while time.monotonic() < end:
             r, _, _ = select.select([fd], [], [], 0.2)
             if not r:
                 continue
@@ -360,6 +361,7 @@ class Gps(object):
                 epoch = e2
         gga_ok = (arrival - self.gga_mono < 2.5e9 and
                   self.gga["quality"] >= 1 and
+                  self.gga["sats"] >= MIN_SATS and
                   self.gga["hdop"] <= MAX_HDOP)
         ok = r["valid"] and gga_ok
         self.rmc_valid = ok

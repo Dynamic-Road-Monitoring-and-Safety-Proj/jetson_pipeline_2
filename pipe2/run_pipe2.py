@@ -123,6 +123,7 @@ def main():
     t_start = last_hb = last_log = time.monotonic()
     hb_frames = hb_infer = 0
     last_frame_mono = 0
+    stalls = 0
     sd_notify("READY=1")
     log("running")
     rc = 0
@@ -134,6 +135,7 @@ def main():
                     cam = Camera()
                     cam_open_t = time.monotonic()
                     log("camera opened")
+
                 except Exception as e:
                     if now - cam_err_logged > 10:
                         log("camera not available:", e)
@@ -145,6 +147,7 @@ def main():
                 fr, m, s2 = cam.read(seq, timeout=0.5)
                 if fr is not None:
                     seq = s2
+                    stalls = 0
                     frames += 1
                     hb_frames += 1
                     last_frame_mono = now
@@ -157,8 +160,17 @@ def main():
                             fusion.submit(tid, det, m)
                             n_det += 1
                 elif now - max(last_frame_mono, cam_open_t) > 20:
-                    # cam thread can itself be stuck inside cap.read()
-                    raise RuntimeError("camera produced no frames for 20 s")
+                    # cam thread can itself be stuck inside cap.read():
+                    # drop it and reopen in-process (no restart => no empty
+                    # new session every minute while the camera is unplugged)
+                    stalls += 1
+                    log("camera produced no frames for 20 s -> reopen (%d)"
+                        % stalls)
+                    if stalls > 5:
+                        raise RuntimeError("camera stalled %d times" % stalls)
+                    cam.release()
+                    cam = None
+                    last_frame_mono = 0
             if not bm.alive():
                 raise RuntimeError("batch writer died: %s" % bm.failed)
             fusion.poll()

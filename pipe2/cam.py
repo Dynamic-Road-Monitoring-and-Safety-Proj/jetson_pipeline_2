@@ -5,7 +5,7 @@ A thread reads the camera continuously and keeps only the NEWEST frame with
 its mono timestamp (stamped the moment the frame arrives). The YOLO loop
 takes the latest frame, so inference lag never makes the timestamp stale.
 Auto-reopens if the USB cam disappears.
-Env: P2_CAM_LAT_S (0.08), P2_CAM (usb|csi, default usb), P2_CAM_DEV (default /dev/video0),
+Env: P2_CAM_LAT_S (0.068, tap-test calibrated), P2_CAM (usb|csi, default usb), P2_CAM_DEV (default /dev/video0),
      P2_CAM_W/H/FPS (default 1280x720@30).
 """
 import os
@@ -22,9 +22,9 @@ DEV = os.environ.get("P2_CAM_DEV", "/dev/video0")
 W = int(os.environ.get("P2_CAM_W", "1280"))
 H = int(os.environ.get("P2_CAM_H", "720"))
 FPS = int(os.environ.get("P2_CAM_FPS", "30"))
-# Capture->arrival delay (exposure + USB + MJPG decode). UNCALIBRATED default;
-# frame time = arrival - this. Calibrate with a flash/IMU-tap test later.
-CAM_LAT_NS = int(float(os.environ.get("P2_CAM_LAT_S", "0.08")) * 1e9)
+# Capture->arrival delay (exposure + USB + MJPG decode). tap-test calibrated 2026-11-10 (0.068 +-0.006);
+# frame time = arrival - this.
+CAM_LAT_NS = int(float(os.environ.get("P2_CAM_LAT_S", "0.068")) * 1e9)
 
 
 def pipeline(source=SRC, dev=DEV, w=W, h=H, fps=FPS):
@@ -112,7 +112,9 @@ class Camera(object):
         self.stop_ev.set()
         if self.th:
             self.th.join(2)
-        if self.cap is not None:
+        # never release the capture while the reader thread may still be
+        # blocked inside cap.read() (can hang/crash): leak it instead
+        if self.cap is not None and not (self.th and self.th.is_alive()):
             self.cap.release()
 
 

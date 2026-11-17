@@ -6,7 +6,7 @@ For ~10 s: slide the board QUICKLY ~15-20 cm toward the FRONT (the direction
 you call front), pause 1 s, bring it back SLOWLY, pause, repeat (about 4x).
 Keep the board's orientation unchanged (just slide, don't rotate).
 Prints which axis and sign is forward (and which one is up from gravity).
-Safe to run while the service runs."""
+Safe to run while the service runs (register reads are atomic I2C transactions)."""
 import os
 import sys
 import time
