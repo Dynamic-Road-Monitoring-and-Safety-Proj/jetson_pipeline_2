@@ -5,6 +5,7 @@ Engine: FP16 batch-1, built from yolov11n_best.onnx (512 input, matches
 training). Lives in jetson_pipeline_2/models/ (no Pipeline 1 dependency);
 override with P2_ENGINE. Confidence threshold 0.40 (P2_CONF). Reported classes: P2_CLASSES (default garbage,pothole). Every call returns ALL boxes above CONF_TH (server dedups).
 """
+import json
 import os
 import time
 
@@ -17,17 +18,20 @@ try:
 except ImportError:
     HAS_TRT = False
 
-IMG = 512
 CONF_TH = float(os.environ.get("P2_CONF", "0.40"))
 IOU_TH = 0.45
-CLASSES = ["crack", "garbage", "manhole", "pothole"]
+MODELS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models")
+# models/model.json: {"engine": "<file>", "classes": [names in TRAINING order],
+#                     "imgsz": 640}. Swapping a model = new engine + edit this file.
+CFG = json.load(open(os.environ.get("P2_MODEL_CFG") or
+                     os.path.join(MODELS, "model.json")))
+CLASSES = CFG["classes"]
 # Only these classes are reported (comma list, env P2_CLASSES). Scores of
 # all other classes are ignored BEFORE argmax, so they cannot steal a box.
 KEEP = [i for i, c in enumerate(CLASSES)
         if c in os.environ.get("P2_CLASSES", "garbage,pothole").split(",")]
-ENGINE = (os.environ.get("P2_ENGINE") or os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "..", "models",
-    "yolov11n_best.engine"))
+ENGINE = (os.environ.get("P2_ENGINE") or os.path.join(MODELS, CFG["engine"]))
+IMG = int(CFG.get("imgsz", 512))     # verified against the engine at load
 
 
 class Yolo(object):
@@ -48,6 +52,14 @@ class Yolo(object):
             tuple(self.eng.get_binding_shape(0)), np.float32)
         self.h_out = np.empty(
             tuple(self.eng.get_binding_shape(1)), np.float32)
+        if self.h_in.shape[2:] != (IMG, IMG):
+            raise RuntimeError("engine input %s != model.json imgsz %d" % (
+                self.h_in.shape, IMG))
+        if self.h_out.shape[1] != 4 + len(CLASSES):
+            raise RuntimeError("engine output %s != 4+%d classes in model.json"
+                               % (self.h_out.shape, len(CLASSES)))
+        if not KEEP:
+            raise RuntimeError("P2_CLASSES matches none of %s" % CLASSES)
         self.d_in = cuda.mem_alloc(self.h_in.nbytes)
         self.d_out = cuda.mem_alloc(self.h_out.nbytes)
         self.stream = cuda.Stream()

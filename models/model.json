@@ -1,0 +1,2 @@
+{"engine": "yolov11n_best.engine", "imgsz": 512,
+ "classes": ["crack", "garbage", "manhole", "pothole"]}
