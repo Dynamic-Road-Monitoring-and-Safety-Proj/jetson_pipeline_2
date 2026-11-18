@@ -9,10 +9,12 @@ DATA = os.path.abspath(DATA)
 # detections.csv: one row = one detection with everything already fused
 DET_HDR = ["timestamp", "track_id", "class", "confidence", "x1", "y1",
            "x2", "y2", "latitude", "longitude", "gps_valid", "speed_mps",
-           "accel_x", "accel_y", "accel_z", "gyro_x", "gyro_y", "gyro_z"]
+           "accel_x", "accel_y", "accel_z", "gyro_x", "gyro_y", "gyro_z",
+           "image"]   # image: relative path inside the batch folder, or blank
 IMU_HDR = ["timestamp", "accel_x", "accel_y", "accel_z",
            "gyro_x", "gyro_y", "gyro_z"]
-DET_COLS = len(DET_HDR)   # 18
+DET_COLS = len(DET_HDR)   # 19 (18 before the image column existed)
+DET_COLS_OLD = DET_COLS - 1
 IMU_COLS = len(IMU_HDR)   # 7
 
 

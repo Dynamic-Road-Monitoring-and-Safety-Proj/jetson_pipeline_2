@@ -11,6 +11,11 @@ restarts the whole thing. A systemd watchdog ping is sent from the main
 loop, so a hung loop (CUDA/GStreamer stall) also gets restarted.
 
 Env: P2_FPS (12), P2_CONF (0.40), P2_CAM_DEV, P2_GPS_DEV, P2_DATA ...
+Review images (for checking the CSV by eye): P2_SAVE_IMG=1, P2_IMG_Q=80 (JPEG
+quality), P2_IMG_MIN_S=1.0 (gap between any two images), P2_IMG_CLASS_S=2.0
+(gap per class), P2_IMG_DRAW=0 (1 = burn boxes into a copy), P2_IMG_MIN_FREE_MB
+=5000 (pause saving below this). One RAW frame per NEW track, saved in the
+batch's img/ folder; the CSV 'image' column points to it.
 """
 import fcntl
 import json
@@ -33,6 +38,12 @@ from imu import ImuThread  # noqa: E402
 from track import Tracker  # noqa: E402
 
 TARGET_FPS = float(os.environ.get("P2_FPS", "12"))
+SAVE_IMG = os.environ.get("P2_SAVE_IMG", "1") == "1"
+IMG_Q = int(os.environ.get("P2_IMG_Q", "80"))
+IMG_MIN_S = float(os.environ.get("P2_IMG_MIN_S", "1.0"))
+IMG_CLASS_S = float(os.environ.get("P2_IMG_CLASS_S", "2.0"))
+IMG_DRAW = os.environ.get("P2_IMG_DRAW", "0") == "1"
+IMG_MIN_FREE_MB = int(os.environ.get("P2_IMG_MIN_FREE_MB", "5000"))
 HEARTBEAT_S = 5.0
 LOG_S = 30.0
 
@@ -72,6 +83,22 @@ def write_status(st):
         os.replace(p + ".tmp", p)
     except OSError:
         pass
+
+
+def encode_frame(fr, res):
+    """JPEG bytes of the exact frame YOLO saw (boxes only on a copy)."""
+    import cv2
+    img = fr
+    if IMG_DRAW:
+        img = fr.copy()
+        for _tid, d in res:
+            cv2.rectangle(img, (int(d[2]), int(d[3])), (int(d[4]), int(d[5])),
+                          (0, 255, 255), 2)
+            cv2.putText(img, "%s %.2f" % (d[0], d[1]),
+                        (int(d[2]), max(14, int(d[3]) - 5)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, IMG_Q])
+    return buf.tobytes() if ok else None
 
 
 def main():
@@ -124,6 +151,11 @@ def main():
     hb_frames = hb_infer = 0
     last_frame_mono = 0
     stalls = 0
+    max_tid = 0              # tracker ids only grow: tid > max_tid == new track
+    last_img = 0.0
+    last_cls = {}
+    img_disk_ok = True
+    n_img = n_img_fail = n_img_skipped = 0
     sd_notify("READY=1")
     log("running")
     rc = 0
@@ -156,8 +188,30 @@ def main():
                         dets = yolo(fr)
                         infer += 1
                         hb_infer += 1
-                        for tid, det in trk.step(dets, m / 1e9):
-                            fusion.submit(tid, det, m)
+                        res = trk.step(dets, m / 1e9)
+                        jpg = None
+                        new = [d for t, d in res if t > max_tid]
+                        if res:
+                            max_tid = max(max_tid, max(t for t, _ in res))
+                        if SAVE_IMG and new:
+                            if (img_disk_ok and now - last_img >= IMG_MIN_S and
+                                    any(now - last_cls.get(d[0], -1e9)
+                                        >= IMG_CLASS_S for d in new)):
+                                try:
+                                    jpg = encode_frame(fr, res)
+                                except Exception as e:
+                                    log("image encode failed:", repr(e))
+                                if jpg:
+                                    n_img += 1
+                                    last_img = now
+                                    for d in new:
+                                        last_cls[d[0]] = now
+                                else:
+                                    n_img_fail += 1
+                            else:
+                                n_img_skipped += 1
+                        for tid, det in res:
+                            fusion.submit(tid, det, m, jpg)
                             n_det += 1
                 elif now - max(last_frame_mono, cam_open_t) > 20:
                     # cam thread can itself be stuck inside cap.read():
@@ -177,6 +231,8 @@ def main():
             now = time.monotonic()
             if now - last_hb >= HEARTBEAT_S:
                 dt = now - last_hb
+                free_mb = int(shutil.disk_usage(DATA).free / 1e6)
+                img_disk_ok = free_mb >= IMG_MIN_FREE_MB
                 st = {"time_utc": clock.utc_s(mono_ns()),
                       "uptime_s": round(now - t_start, 1),
                       "session": bm.sess_id, "batch": bm.bid,
@@ -193,8 +249,12 @@ def main():
                       "gps": gps.status(), "clock": clock.snapshot(),
                       "writer_queue": bm.q.qsize(),
                       "dropped": bm.dropped, "writer_ok": bm.alive(),
-                      "disk_free_mb": int(shutil.disk_usage(DATA).free
-                                          / 1e6)}
+                      "images": {"on": SAVE_IMG, "queued": n_img,
+                                 "skipped_rate_or_disk": n_img_skipped,
+                                 "encode_failed": n_img_fail,
+                                 "write_failed": bm.img_failed,
+                                 "paused_low_disk": not img_disk_ok},
+                      "disk_free_mb": free_mb}
                 write_status(st)
                 sd_notify("WATCHDOG=1")
                 if clock.check_system():

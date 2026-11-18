@@ -10,13 +10,15 @@ Run by run_pipe2.py before a new session starts (single instance only).
  - Stale ACTIVE session.json: -> INTERRUPTED.
 All rewrites are atomic (tmp + fsync + rename).
 """
+import glob
 import hashlib
 import os
 
-from common import (DATA, DET_COLS, IMU_COLS, atomic_json, fsync_dir,
-                    read_json)
+from common import (DATA, DET_COLS, DET_COLS_OLD, IMU_COLS, atomic_json,
+                    fsync_dir, read_json)
 
-WANT = {"detections.csv": DET_COLS, "imu.csv": IMU_COLS}
+# detections.csv: 19 cols now; a batch left OPEN by the pre-image version has 18
+WANT = {"detections.csv": (DET_COLS, DET_COLS_OLD), "imu.csv": (IMU_COLS,)}
 
 
 def repair_csv(path, ncols):
@@ -37,7 +39,7 @@ def repair_csv(path, ncols):
         tail = None
     hdr, rows, dropped = lines[0] if lines else b"", [], 0
     for ln in lines[1:]:
-        if b"\x00" in ln or len(ln.split(b",")) != ncols:
+        if b"\x00" in ln or len(ln.split(b",")) not in ncols:
             dropped += 1
         else:
             rows.append(ln)
@@ -123,6 +125,11 @@ def _one(rep, sess, b, bdir):
             m = {"session_id": sess, "batch_id": b,
                  "note": "metadata rebuilt by recover"}
         counts, drop = {}, 0
+        for t in glob.glob(os.path.join(bdir, "img", "*.tmp")):
+            try:
+                os.remove(t)        # torn image write (never referenced)
+            except OSError:
+                pass
         for name, nc in WANT.items():
             g, d = repair_csv(os.path.join(bdir, name), nc)
             counts[name], drop = g, drop + d

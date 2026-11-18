@@ -51,17 +51,17 @@ class ImuRing(object):
 
 class Fusion(object):
     def __init__(self, gps, ring, sink):
-        """sink(mono_ns, tail_list) receives finished rows in time order."""
+        """sink(mono_ns, tail_list, jpg_bytes_or_None) receives finished rows in time order."""
         self.gps = gps
         self.ring = ring
         self.sink = sink
         self.pend = collections.deque()
         self.n_rows = self.n_gps = self.n_imu_missing = 0
 
-    def submit(self, track_id, det, m):
+    def submit(self, track_id, det, m, jpg=None):
         if len(self.pend) >= PEND_MAX:
             self._resolve(self.pend.popleft())
-        self.pend.append((m, track_id, det))
+        self.pend.append((m, track_id, det, jpg))
 
     def poll(self, now=None):
         now = now or mono_ns()
@@ -78,7 +78,7 @@ class Fusion(object):
             self._resolve(self.pend.popleft())
 
     def _resolve(self, item):
-        m, tid, det = item
+        m, tid, det, jpg = item
         cls, conf, x1, y1, x2, y2 = det
         valid, lat, lon, spd = self.gps.at(m)
         imu, dt = self.ring.nearest(m)
@@ -97,7 +97,7 @@ class Fusion(object):
                 1 if valid else 0,
                 "%.2f" % spd if valid else ""] + imu_f
         self.n_rows += 1
-        self.sink(m, tail)
+        self.sink(m, tail, jpg)
 
 
 def selftest():
@@ -123,7 +123,7 @@ def selftest():
     g, ring = FakeGps(), ImuRing()
     for k in range(0, 3000, 10):
         ring.push(k, (0.0, 0.0, 1.0, 0.0, 0.0, 0.0))
-    f = Fusion(g, ring, lambda m, t: out.append((m, t)))
+    f = Fusion(g, ring, lambda m, t, j=None: out.append((m, t)))
     f.submit(1, ("pothole", 0.9, 1, 2, 3, 4), 1500)   # bracketed
     f.submit(2, ("crack", 0.8, 1, 2, 3, 4), 5 * 10 ** 9)  # no GPS, no IMU
     f.poll(now=1600)

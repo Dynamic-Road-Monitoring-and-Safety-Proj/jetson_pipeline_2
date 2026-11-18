@@ -68,6 +68,7 @@ class BatchManager(object):
         self.dropped = 0
         self.n = 0
         self.nd = self.ni = 0
+        self.nimg = self.img_bytes = self.img_failed = 0
         self.tot_det = self.tot_imu = 0
         self.det_f = self.imu_f = None
         self.stop_ev = threading.Event()
@@ -78,17 +79,20 @@ class BatchManager(object):
         self.th.start()
 
     # ---- producer API (thread-safe) --------------------------------
-    def det(self, mono, tail):
-        """tail: iterable of the 17 non-timestamp detection columns."""
-        self._put(("d", mono, tail))
+    def det(self, mono, tail, jpg=None):
+        """tail: the 17 non-timestamp, non-image detection columns.
+        jpg: encoded JPEG bytes of the frame (or None). The writer saves it
+        in THIS row's batch (img/f<mono_ms>.jpg, shared by all rows of one
+        frame) and fills the 'image' column only if the file really landed."""
+        self._put(("d", mono, tail, jpg))
 
     def imu(self, mono, vals):
-        self._put(("i", mono, vals))
+        self._put(("i", mono, vals, None))
 
     def rotate(self):
         """Force a new batch (clock state changed)."""
         try:
-            self.q.put(("r", 0, None), timeout=1.0)
+            self.q.put(("r", 0, None, None), timeout=1.0)
         except queue.Full:
             self.dropped += 1
 
@@ -103,7 +107,7 @@ class BatchManager(object):
 
     def close(self):
         try:
-            self.q.put(("s", 0, None), timeout=2.0)
+            self.q.put(("s", 0, None, None), timeout=2.0)
         except queue.Full:
             pass
         self.th.join(10)
@@ -130,6 +134,7 @@ class BatchManager(object):
              "utc_synced": snap["utc_synced"],
              "clock_source": snap["source"],
              "det_rows": self.nd, "imu_rows": self.ni,
+             "images": self.nimg, "image_bytes": self.img_bytes,
              "imu_frame": "car: x=forward y=left z=up (accel g, gyro dps)",
              "schema": {"detections": DET_HDR, "imu": IMU_HDR}}
         if extra:
@@ -153,6 +158,7 @@ class BatchManager(object):
         self.t0_utc = self.clock.utc_s(self.t0_mono)
         self.t0 = time.monotonic()
         self.nd = self.ni = 0
+        self.nimg = self.img_bytes = 0
         self._last_flush = self._last_sync = time.monotonic()
         self._meta("OPEN")
         fsync_dir(self.sess)
@@ -229,6 +235,36 @@ class BatchManager(object):
                            for n in ("detections.csv", "imu.csv")}
             atomic_json(mp, m)
 
+    def _save_img(self, mono, jpg):
+        """Atomic JPEG write into this batch's img/. Returns the relative
+        path for the CSV, or "" on failure (the row is still written)."""
+        name = "f%d.jpg" % (mono // 1000000)
+        rel = "img/" + name
+        d = os.path.join(self.bdir, "img")
+        path = os.path.join(d, name)
+        try:
+            if os.path.exists(path):        # same frame, earlier row
+                return rel
+            os.makedirs(d, exist_ok=True)
+            with open(path + ".tmp", "wb") as f:
+                f.write(jpg)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(path + ".tmp", path)
+            self.nimg += 1
+            self.img_bytes += len(jpg)
+            return rel
+        except OSError:
+            self.img_failed += 1
+            return ""
+
+    def _write_det(self, mono, tail, jpg):
+        ts = (mono + self.off["offset_ns"]) / 1e9
+        rel = self._save_img(mono, jpg) if jpg else ""
+        self.det_f.write("%.3f,%s,%s\n" % (
+            ts, ",".join(str(x) for x in tail), rel))
+        self.nd += 1
+
     def _writer_guard(self):
         # A dead writer must be LOUD: main loop checks alive() and exits
         # non-zero so systemd restarts + recover.py repairs the batch.
@@ -242,14 +278,11 @@ class BatchManager(object):
     def _writer(self):
         while True:
             try:
-                kind, mono, data = self.q.get(timeout=0.5)
+                kind, mono, data, jpg = self.q.get(timeout=0.5)
             except queue.Empty:
-                kind = None
+                kind = jpg = None
             if kind == "d":
-                ts = (mono + self.off["offset_ns"]) / 1e9
-                self.det_f.write("%.3f,%s\n" % (
-                    ts, ",".join(str(x) for x in data)))
-                self.nd += 1
+                self._write_det(mono, data, jpg)
             elif kind == "i":
                 ts = (mono + self.off["offset_ns"]) / 1e9
                 self.imu_f.write("%.3f,%.4f,%.4f,%.4f,%.2f,%.2f,%.2f\n" % (
@@ -282,14 +315,11 @@ class BatchManager(object):
         # drain whatever is left, then finalize
         while True:
             try:
-                kind, mono, data = self.q.get_nowait()
+                kind, mono, data, jpg = self.q.get_nowait()
             except queue.Empty:
                 break
             if kind == "d":
-                self.det_f.write("%.3f,%s\n" % (
-                    (mono + self.off["offset_ns"]) / 1e9,
-                    ",".join(str(x) for x in data)))
-                self.nd += 1
+                self._write_det(mono, data, jpg)
             elif kind == "i":
                 self.imu_f.write("%.3f,%.4f,%.4f,%.4f,%.2f,%.2f,%.2f\n" % (
                     ((mono + self.off["offset_ns"]) / 1e9,) + tuple(data)))
