@@ -213,6 +213,9 @@ def main():
                         for tid, det in res:
                             fusion.submit(tid, det, m, jpg)
                             n_det += 1
+                elif cam.eof:
+                    log("video file finished -> stopping")
+                    break
                 elif now - max(last_frame_mono, cam_open_t) > 20:
                     # cam thread can itself be stuck inside cap.read():
                     # drop it and reopen in-process (no restart => no empty

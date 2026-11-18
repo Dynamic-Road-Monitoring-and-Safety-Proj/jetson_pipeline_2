@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """YOLO TensorRT inference. Model, input size and class ORDER come from
 models/model.json (engine FP16 batch-1, built from the trained model's ONNX).
-Confidence threshold 0.40 (P2_CONF). Reported classes: P2_CLASSES (default
-garbage,pothole); other classes are ignored before argmax. Per-class NMS."""
+Confidence threshold 0.55 (P2_CONF). Reported classes: P2_CLASSES (default
+pothole only); other classes are ignored before argmax. Per-class NMS."""
 import json
 import os
 import time
@@ -16,7 +16,7 @@ try:
 except ImportError:
     HAS_TRT = False
 
-CONF_TH = float(os.environ.get("P2_CONF", "0.40"))
+CONF_TH = float(os.environ.get("P2_CONF", "0.55"))
 IOU_TH = 0.45
 MODELS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models")
 # models/model.json: {"engine": "<file>", "classes": [names in TRAINING order],
@@ -28,7 +28,7 @@ CLASSES = CFG["classes"]
 # all other classes are ignored BEFORE argmax, so they cannot steal a box.
 KEEP = [i for i, c in enumerate(CLASSES)
         if c in [x.strip() for x in
-                   os.environ.get("P2_CLASSES", "garbage,pothole").split(",")]]
+                   os.environ.get("P2_CLASSES", "pothole").split(",")]]
 ENGINE = (os.environ.get("P2_ENGINE") or os.path.join(MODELS, CFG["engine"]))
 IMG = int(CFG.get("imgsz", 512))     # verified against the engine at load
 
